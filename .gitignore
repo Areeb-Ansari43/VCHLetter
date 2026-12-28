@@ -3,3 +3,6 @@ src/audit_logs.json
 .streamlit/secrets.toml
 .auth_store.json
 src/.auth_store.json
+# Google service-account keys must never be committed
+*service-account*.json
+gdrive-*.json

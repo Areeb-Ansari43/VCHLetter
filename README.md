@@ -14,6 +14,9 @@ Main file: `streamlit_app.py` (it runs `src/streamlit_app.py`).
 - **Bulk Upload** – upload many licences at once (e.g. 75), they're read 4 at a time, then
   pick a car for each driver in the table and download every permission letter as a ZIP,
   one combined PDF for printing, or one by one.
+- **Google Drive links** – paste a drive.google.com file link under the licence upload and press
+  "Fetch licence". The server downloads it with a read-only service account (the file stays private)
+  and reads it exactly like an upload. Only JPG, PNG, WebP and PDF up to 10 MB.
 - **Audit logs** – searchable history with links to stored PDFs.
 
 ## Secrets (Streamlit Cloud → App settings → Secrets)
@@ -24,6 +27,7 @@ Main file: `streamlit_app.py` (it runs `src/streamlit_app.py`).
 | `RESEND_FROM` | Sender, e.g. `FA-IBI Workspace <login@virtual-carhire.co.uk>` (domain must be verified in Resend) |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Document storage, audit history and the login account |
 | `AZURE_DOCINTEL_ENDPOINT`, `AZURE_DOCINTEL_KEY` | Licence scanning |
+| `GDRIVE_SERVICE_ACCOUNT_FILE` | Path to the Google service-account key file on the server (for "Fetch licence" from a Drive link) |
 | `gcp_service_account` | Optional Google Drive upload |
 
 ## Login

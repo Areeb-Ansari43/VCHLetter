@@ -628,6 +628,7 @@ def flush_notices():
 #  LOGIN SESSION (email + password + email code, remembered by a signed cookie)
 # ─────────────────────────────────────────────
 import fa_auth
+import gdrive_reader as gdr
 
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -2533,6 +2534,7 @@ STATE_DEFAULTS = dict(
     perm_pdf=None, perm_filename="Permission Letter", contract_pdf=None, contract_filename="Contract",
     contract_no="", _auto_perm_name="Permission Letter", _auto_contract_name="Contract",
     _auto_contract_no=build_default_contract_no("", ""),
+    drive_file=None, drive_error="",
 )
 
 def init_state():
@@ -2676,6 +2678,8 @@ def reset_workspace():
     for k, v in STATE_DEFAULTS.items():
         st.session_state[k] = v
     st.session_state["_scanner_nonce"] = st.session_state.get("_scanner_nonce", 0) + 1
+    st.session_state["_drive_nonce"] = st.session_state.get("_drive_nonce", 0) + 1
+    st.session_state["_needs_full_rerun"] = True   # refresh the scanner too, not just the forms
     queue_notice("Workspace cleared — ready for the next customer.", "info")
 
 def apply_ocr_results_to_session_state(p: dict):
@@ -3289,6 +3293,50 @@ if st.session_state.current_page == "bulk":
 # ─────────────────────────────────────────────
 #  SECURED MASTER WORKSPACE
 # ─────────────────────────────────────────────
+# ─────────────────────────────────────────────
+#  GOOGLE DRIVE LICENCE FETCH (server side)
+#  The browser only sends the pasted link. Credentials, the Drive API call
+#  and the file never leave the server. Nothing personal is logged.
+# ─────────────────────────────────────────────
+def _drive_account_info() -> dict | None:
+    return gdr.load_service_account_info(
+        get_secret("GDRIVE_SERVICE_ACCOUNT_JSON") or get_secret("gcp_service_account") or None,
+        get_secret("GDRIVE_SERVICE_ACCOUNT_FILE") or None,
+    )
+
+@st.cache_resource(show_spinner=False)
+def _drive_service_cached(key_fingerprint: str, _info: dict):
+    return gdr.build_drive_service(_info)
+
+def drive_service_email() -> str:
+    info = _drive_account_info()
+    return str(info.get("client_email", "")) if info else ""
+
+def fetch_licence_from_drive(link: str) -> dict:
+    """Fetch a licence by Drive link and read it with the normal licence reader."""
+    if not st.session_state.get("authenticated") or not st.session_state.get("user_email"):
+        raise gdr.DriveLicenceError("not_authorised")
+    file_id = gdr.extract_drive_file_id(link)           # validates the link first
+    info = _drive_account_info()
+    if not info:
+        raise gdr.DriveLicenceError("not_configured")
+    try:
+        fingerprint = hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+        service = _drive_service_cached(fingerprint, info)
+    except Exception:
+        raise gdr.DriveLicenceError("not_configured") from None
+    data, kind, name = gdr.fetch_licence_file(service, file_id)
+    buf = io.BytesIO(data)
+    buf.name = name if name.lower().endswith(("." + kind, ".jpeg")) else f"{name}.{kind}"
+    try:
+        fields, engine = scan_licence(buf)               # the same reader as uploads
+    except Exception as e:
+        busy = "busy" in str(e).lower()
+        raise gdr.DriveLicenceError("reader_busy" if busy else "unreadable") from None
+    if not (fields.get("surname") or fields.get("forename") or fields.get("licence")):
+        raise gdr.DriveLicenceError("unreadable")
+    return {"fields": fields, "engine": engine, "bytes": data, "name": buf.name}
+
 @st.cache_data(max_entries=8, show_spinner=False)
 def licence_thumbnail(file_bytes: bytes, name: str) -> tuple[bytes, int]:
     """Small preview of the licence: just the card when it can be found.
@@ -3324,6 +3372,7 @@ with top_scan:
                         try:
                             p, engine = scan_licence(uploaded)
                             apply_ocr_results_to_session_state(p)
+                            st.session_state.drive_file = None
                             st.session_state.scan_engine = engine + (f" in {p['seconds']}s" if p.get("seconds") is not None else "")
                             found = [lbl for k, lbl in (("surname", "name"), ("licence", "licence no"), ("dob", "date of birth"),
                                                          ("expiry", "expiry"), ("address", "address"), ("postcode", "postcode")) if p.get(k)]
@@ -3352,6 +3401,22 @@ with top_scan:
                     if st.button("Scan again", key="rescan_btn", icon=":material/refresh:", type="tertiary"):
                         st.session_state.last_scan_id = ""
                         st.rerun()
+        elif st.session_state.get("drive_file"):
+            dfile = st.session_state.drive_file
+            pv1, pv2 = st.columns([1, 1], vertical_alignment="center", gap="small")
+            with pv1:
+                try:
+                    thumb, thumb_w = licence_thumbnail(dfile["bytes"], dfile["name"])
+                    st.image(thumb, width=thumb_w)
+                except Exception:
+                    st.caption("Preview not available for this file.")
+            with pv2:
+                st.caption(f"From Google Drive · {dfile['name']}")
+                if st.session_state.scan_engine:
+                    st.caption(f"Read with {st.session_state.scan_engine}")
+                if st.session_state.ocr_signature_bytes:
+                    st.caption("Signature")
+                    st.image(st.session_state.ocr_signature_bytes, width=130)
         else:
             st.html("""
             <div class="licence-preview-card" style="border: 1px dashed #3f4454; padding: 14px; text-align: center; color: #9ca3af; max-width: 100%;">
@@ -3359,6 +3424,46 @@ with top_scan:
                 <div style="font-weight: 600; font-size: 13px; color: #d1d5db;">Licence Preview</div>
                 <div style="font-size: 11px; margin-top: 2px;">Upload the licence and every field fills in automatically.</div>
             </div>""")
+
+        # ── Or fetch the licence from a Google Drive link ──
+        drive_nonce = st.session_state.get("_drive_nonce", 0)
+        with st.form(key=f"drive_form_{drive_nonce}", border=False):
+            dc1, dc2 = st.columns([3, 1.25], vertical_alignment="bottom", gap="small")
+            with dc1:
+                drive_link = st.text_input(
+                    "Or paste a Google Drive link", key=f"drive_link_{drive_nonce}",
+                    placeholder="https://drive.google.com/file/d/…",
+                    help="In Google Drive: right-click the licence → Share → Copy link. "
+                         "The file must be in the folder shared with the app's service account.",
+                )
+            with dc2:
+                fetch = st.form_submit_button("Fetch licence", icon=":material/cloud_download:", width="stretch")
+        if fetch:
+            with st.spinner("Fetching the licence from Google Drive and reading it…"):
+                try:
+                    res = fetch_licence_from_drive(drive_link)
+                except gdr.DriveLicenceError as err:
+                    msg = gdr.ERROR_MESSAGES.get(err.code, gdr.ERROR_MESSAGES["drive_error"])
+                    if err.code == "not_shared" and drive_service_email():
+                        msg += f" The service account email is: {drive_service_email()}"
+                    st.session_state.drive_error = msg
+                except Exception:
+                    st.session_state.drive_error = gdr.ERROR_MESSAGES["drive_error"]
+                else:
+                    # Same path as an upload: fill the form, keep the file for the preview.
+                    apply_ocr_results_to_session_state(res["fields"])
+                    secs = res["fields"].get("seconds")
+                    st.session_state.scan_engine = res["engine"] + (f" in {secs}s" if secs is not None else "")
+                    st.session_state.drive_file = {"name": res["name"], "bytes": res["bytes"]}
+                    st.session_state.drive_error = ""
+                    st.session_state.last_scan_id = hashlib.md5(res["bytes"]).hexdigest()
+                    st.session_state["_scanner_nonce"] = st.session_state.get("_scanner_nonce", 0) + 1
+                    st.session_state["_drive_nonce"] = drive_nonce + 1
+                    add_audit_log("Licence Scanned", details=f"Source: Google Drive, Engine: {res['engine']}")
+                    queue_notice("Licence read from Google Drive — check the details, choose the vehicle, then generate.", "success")
+                    st.rerun()
+        if st.session_state.get("drive_error"):
+            st.error(st.session_state.drive_error, icon=":material/error:")
         if not azure_ocr_available() and pytesseract is None:
             st.caption("⚠️ No scanner engine configured — add the Azure Document Intelligence secrets.")
 
