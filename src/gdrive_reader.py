@@ -129,14 +129,14 @@ def _http_status(exc: Exception) -> int | None:
         return None
 
 
-def fetch_licence_file(service, file_id: str) -> tuple[bytes, str, str]:
-    """Download a licence file by ID. Returns (bytes, file_type, file_name).
+def fetch_licence_file(service, file_id: str) -> tuple[bytes, str, str, list]:
+    """Download a licence file by ID. Returns (bytes, file_type, file_name, parent_ids).
 
     Raises DriveLicenceError with not_shared / wrong_type / too_large / drive_error.
     """
     files = service.files()
     try:
-        meta = files.get(fileId=file_id, fields="id,name,mimeType,size", supportsAllDrives=True).execute()
+        meta = files.get(fileId=file_id, fields="id,name,mimeType,size,parents", supportsAllDrives=True).execute()
     except Exception as e:
         status = _http_status(e)
         raise DriveLicenceError("not_shared" if status in (403, 404) else "drive_error") from None
@@ -162,4 +162,53 @@ def fetch_licence_file(service, file_id: str) -> tuple[bytes, str, str]:
     if kind is None:
         raise DriveLicenceError("wrong_type")
     name = re.sub(r"[^\w .()-]", "", str(meta.get("name") or "licence"))[:80] or "licence"
-    return data, kind, name
+    return data, kind, name, list(meta.get("parents") or [])
+
+
+def folder_names(service, parent_ids: list, max_levels: int = 6) -> list[str]:
+    """Names of the folders above a file, nearest first.
+
+    Stops at the top of what the service account can see (the shared folder).
+    """
+    names, seen = [], set()
+    parents = list(parent_ids or [])
+    while parents and len(names) < max_levels:
+        pid = parents[0]
+        if pid in seen:
+            break
+        seen.add(pid)
+        try:
+            meta = service.files().get(fileId=pid, fields="id,name,parents", supportsAllDrives=True).execute()
+        except Exception:
+            break
+        names.append(str(meta.get("name") or ""))
+        parents = list(meta.get("parents") or [])
+    return names
+
+
+_UK_REG = re.compile(r"(?<![A-Z0-9])([A-Z]{2}\d{2}\s?[A-Z]{3})(?![A-Z0-9])")
+
+
+def reg_from_folder_names(names: list[str], fleet_lookup=None) -> str:
+    """The car registration in a list of folder names (nearest folder first).
+
+    A folder matching a fleet car wins (spacing, case and O/0 look-alikes are
+    ignored by fleet_lookup); otherwise the nearest folder that looks like a
+    current UK reg (AB12 CDE) is used.
+    """
+    if fleet_lookup:
+        for name in names:
+            text = str(name or "").upper()
+            candidates = [re.sub(r"[^A-Z0-9]", "", text)]
+            candidates += [re.sub(r"[^A-Z0-9]", "", m.group(1)) for m in _UK_REG.finditer(text)]
+            for cand in candidates:
+                if 5 <= len(cand) <= 8:
+                    found = fleet_lookup(cand)
+                    if found:
+                        return found
+    for name in names:
+        m = _UK_REG.search(str(name or "").upper())
+        if m:
+            compact = re.sub(r"\s", "", m.group(1))
+            return f"{compact[:4]} {compact[4:]}"
+    return ""

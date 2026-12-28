@@ -16,7 +16,8 @@ Main file: `streamlit_app.py` (it runs `src/streamlit_app.py`).
   one combined PDF for printing, or one by one.
 - **Google Drive links** – paste a drive.google.com file link under the licence upload and press
   "Fetch licence". The server downloads it with a read-only service account (the file stays private)
-  and reads it exactly like an upload. Only JPG, PNG, WebP and PDF up to 10 MB.
+  and reads it exactly like an upload. Only JPG, PNG, WebP and PDF up to 10 MB. The car reg is taken
+  from the folder the licence is in (e.g. /VITO/KO18 HKE/…) and fills the vehicle details.
 - **Audit logs** – searchable history with links to stored PDFs.
 
 ## Secrets (Streamlit Cloud → App settings → Secrets)

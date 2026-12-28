@@ -3325,7 +3325,7 @@ def fetch_licence_from_drive(link: str) -> dict:
         service = _drive_service_cached(fingerprint, info)
     except Exception:
         raise gdr.DriveLicenceError("not_configured") from None
-    data, kind, name = gdr.fetch_licence_file(service, file_id)
+    data, kind, name, parents = gdr.fetch_licence_file(service, file_id)
     buf = io.BytesIO(data)
     buf.name = name if name.lower().endswith(("." + kind, ".jpeg")) else f"{name}.{kind}"
     try:
@@ -3335,7 +3335,12 @@ def fetch_licence_from_drive(link: str) -> dict:
         raise gdr.DriveLicenceError("reader_busy" if busy else "unreadable") from None
     if not (fields.get("surname") or fields.get("forename") or fields.get("licence")):
         raise gdr.DriveLicenceError("unreadable")
-    return {"fields": fields, "engine": engine, "bytes": data, "name": buf.name}
+    # The car's reg is the name of a folder the licence sits in (e.g. /VITO/KO18 HKE/…)
+    reg = gdr.reg_from_folder_names(
+        gdr.folder_names(service, parents),
+        fleet_lookup=lambda text: (find_fleet_vehicle(text) or {}).get("reg"),
+    )
+    return {"fields": fields, "engine": engine, "bytes": data, "name": buf.name, "reg": reg}
 
 @st.cache_data(max_entries=8, show_spinner=False)
 def licence_thumbnail(file_bytes: bytes, name: str) -> tuple[bytes, int]:
@@ -3412,6 +3417,8 @@ with top_scan:
                     st.caption("Preview not available for this file.")
             with pv2:
                 st.caption(f"From Google Drive · {dfile['name']}")
+                if dfile.get("reg"):
+                    st.caption(f"Car from folder: {dfile['reg']}" + ("" if dfile.get("in_fleet") else " (not in fleet list)"))
                 if st.session_state.scan_engine:
                     st.caption(f"Read with {st.session_state.scan_engine}")
                 if st.session_state.ocr_signature_bytes:
@@ -3452,15 +3459,30 @@ with top_scan:
                 else:
                     # Same path as an upload: fill the form, keep the file for the preview.
                     apply_ocr_results_to_session_state(res["fields"])
+                    car = find_fleet_vehicle(res["reg"]) if res.get("reg") else None
+                    if car:
+                        apply_vehicle(car, notice=False)          # reg, make, model, rent, deposit
+                    elif res.get("reg"):
+                        st.session_state["p_form_reg"] = res["reg"]
+                        st.session_state["c_form_rv"] = res["reg"]
+                        st.session_state.sel_reg = ""
+                        st.session_state["global_engine_fleet"] = MANUAL_VEHICLE
+                        refresh_auto_names()
                     secs = res["fields"].get("seconds")
                     st.session_state.scan_engine = res["engine"] + (f" in {secs}s" if secs is not None else "")
-                    st.session_state.drive_file = {"name": res["name"], "bytes": res["bytes"]}
+                    st.session_state.drive_file = {"name": res["name"], "bytes": res["bytes"], "reg": res.get("reg", ""),
+                                                   "in_fleet": bool(car)}
                     st.session_state.drive_error = ""
                     st.session_state.last_scan_id = hashlib.md5(res["bytes"]).hexdigest()
                     st.session_state["_scanner_nonce"] = st.session_state.get("_scanner_nonce", 0) + 1
                     st.session_state["_drive_nonce"] = drive_nonce + 1
                     add_audit_log("Licence Scanned", details=f"Source: Google Drive, Engine: {res['engine']}")
-                    queue_notice("Licence read from Google Drive — check the details, choose the vehicle, then generate.", "success")
+                    if car:
+                        queue_notice(f"Licence read from Google Drive · car {car['reg']} ({car['model']}) from its folder. Check the details, then generate.", "success")
+                    elif res.get("reg"):
+                        queue_notice(f"Licence read from Google Drive · reg {res['reg']} from its folder isn't in the fleet list — add the make & model.", "warning")
+                    else:
+                        queue_notice("Licence read from Google Drive — no car reg found in its folders, so choose the vehicle.", "info")
                     st.rerun()
         if st.session_state.get("drive_error"):
             st.error(st.session_state.drive_error, icon=":material/error:")

@@ -76,7 +76,7 @@ def _service(meta=None, data=b"", meta_error=None):
 def test_fetch_ok_uses_only_the_file_id():
     jpg = _img("JPEG")
     svc, files = _service({"id": ID, "name": "dummy licence.jpg", "mimeType": "image/jpeg", "size": str(len(jpg))}, jpg)
-    data, kind, name = gdr.fetch_licence_file(svc, ID)
+    data, kind, name, parents = gdr.fetch_licence_file(svc, ID)
     assert data == jpg and kind == "jpg" and name == "dummy licence.jpg"
     assert files.get.call_args.kwargs["fileId"] == ID
     assert files.get_media.call_args.kwargs["fileId"] == ID
@@ -152,3 +152,55 @@ def test_app_handler_auth_and_reader():
         with pytest.raises(gdr.DriveLicenceError) as e:
             sa.fetch_licence_from_drive(link)
     assert e.value.code == "not_configured"
+
+
+def test_reg_from_folder_names():
+    import streamlit_app as sa
+    look = lambda t: (sa.find_fleet_vehicle(t) or {}).get("reg")
+    # licence in a sub-folder of the car folder
+    assert gdr.reg_from_folder_names(["Israr returned on 17:10:26", "WR16 UED", "Mercedes", "allcars"], look) == "WR16 UED"
+    # licence directly in the car folder, under a model folder
+    assert gdr.reg_from_folder_names(["KO18 HKE", "VITO", "allcars"], look) == "KO18 HKE"
+    # no spaces / lower case / O-vs-0 look-alike
+    assert gdr.reg_from_folder_names(["sf19wpw"], look) == "SF19 WPW"
+    assert gdr.reg_from_folder_names(["EK70 A00"], look) == "EK70 AOO"
+    # a fleet car further up beats a reg-looking name that isn't in the fleet
+    assert gdr.reg_from_folder_names(["AB12 CDE", "KN73 XLB"], look) == "KN73 XLB"
+    # not in the fleet: still returned so it can be filled in
+    assert gdr.reg_from_folder_names(["scans", "AB12CDE"], look) == "AB12 CDE"
+    # nothing reg-like
+    assert gdr.reg_from_folder_names(["Israr returned on 17:10:26", "Computers"], look) == ""
+
+
+def test_folder_names_walks_up_until_not_visible():
+    tree = {"f1": {"name": "Israr returned on 17:10:26", "parents": ["f2"]},
+            "f2": {"name": "WR16 UED", "parents": ["f3"]},
+            "f3": {"name": "Mercedes", "parents": ["hidden"]}}
+    files = MagicMock()
+    def get(fileId, **k):
+        req = MagicMock()
+        if fileId in tree:
+            req.execute.return_value = tree[fileId]
+        else:
+            req.execute.side_effect = _HttpErr(404)
+        return req
+    files.get.side_effect = get
+    svc = MagicMock(); svc.files.return_value = files
+    assert gdr.folder_names(svc, ["f1"]) == ["Israr returned on 17:10:26", "WR16 UED", "Mercedes"]
+
+
+def test_app_handler_returns_reg_from_folder():
+    import streamlit as st
+    import streamlit_app as sa
+    jpg = _img("JPEG")
+    st.session_state.clear()
+    st.session_state.authenticated = True
+    st.session_state.user_email = "staff@example.com"
+    svc, _ = _service({"id": ID, "name": "dummy.jpg", "mimeType": "image/jpeg", "size": str(len(jpg)), "parents": ["p1"]}, jpg)
+    fields = {"forename": "JANE", "surname": "DUMMY", "licence": "DUMMY812151J99AB"}
+    with patch.object(sa, "_drive_account_info", return_value={"type": "service_account"}), \
+         patch.object(sa, "_drive_service_cached", return_value=svc), \
+         patch.object(sa, "scan_licence", return_value=(fields, "Azure AI")), \
+         patch.object(sa.gdr, "folder_names", return_value=["returned", "KO18 HKE", "VITO"]):
+        res = sa.fetch_licence_from_drive(f"https://drive.google.com/file/d/{ID}/view")
+    assert res["reg"] == "KO18 HKE"
