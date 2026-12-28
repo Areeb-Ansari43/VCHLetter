@@ -940,67 +940,90 @@ def get_full_address(addr: str, postcode: str) -> str:
 #   12-13 initials (padded with 9)    → letters or 9
 #   14   spare digit                  → digit
 #   15-16 check characters            → letters
-# OCR confuses look-alikes (O/0, I/1, S/5, B/8, Z/2, G/6); because every
-# position only allows letters OR digits, the right one can be worked out.
+# OCR confuses look-alikes (O/0, I/1/l, S/5, B/8, Z/2, G/6). Every position
+# only allows letters OR digits, and most positions are fixed by the driver's
+# own surname, initials and date of birth, so the right character can be
+# worked out instead of guessed.
 _LIC_PATTERN = re.compile(r"[A-Z9]{5}\d{6}[A-Z9]{2}\d[A-Z]{2}")
-_TO_LETTER = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B", "4": "A", "7": "T", "3": "E"}
-_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "U": "0", "I": "1", "L": "1", "J": "1", "Z": "2",
-             "S": "5", "G": "6", "B": "8", "T": "7", "A": "4", "E": "3"}
-_LOOKALIKE = {frozenset(p) for p in ("O0", "I1", "L1", "S5", "B8", "Z2", "G6", "Q0", "D0")}
+_LOOKALIKE_GROUPS = ("O0QD", "I1L", "S5", "B8", "Z2", "G6")
+_TO_LETTER = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B"}
+_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "G": "6", "B": "8"}
 _LIC_KIND = ["L9"] * 5 + ["D"] * 6 + ["L9"] * 2 + ["D"] + ["L"] * 2
 
-def _fix_licence_positions(lic16: str) -> str:
-    out = []
-    for ch, kind in zip(lic16, _LIC_KIND):
-        if kind == "D" and not ch.isdigit():
-            ch = _TO_DIGIT.get(ch, ch)
-        elif kind == "L9" and ch.isdigit() and ch != "9":
-            ch = _TO_LETTER.get(ch, ch)
-        elif kind == "L" and ch.isdigit():
-            ch = _TO_LETTER.get(ch, ch)
-        out.append(ch)
-    return "".join(out)
+def _lookalike(a: str, b: str) -> bool:
+    return any(a in g and b in g for g in _LOOKALIKE_GROUPS)
 
-def normalize_license_number(s: str) -> str:
-    """Return the 16-character UK licence number, correcting O/0-style mix-ups."""
-    compact = re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
-    if len(compact) >= 16:
-        for i in range(0, len(compact) - 15):
-            fixed = _fix_licence_positions(compact[i:i + 16])
-            if _LIC_PATTERN.fullmatch(fixed):
-                return fixed
-    return compact
-
-def fix_licence_with_details(lic: str, surname: str = "", forenames: str = "", dob: str = "") -> str:
-    """Use the driver's own details to settle look-alike characters.
-
-    Only swaps a character for its look-alike (e.g. 0→O when the first name
-    starts with O); real differences are left alone.
-    """
-    lic = normalize_license_number(lic)
-    if len(lic) != 16:
-        return lic
+def _licence_expected(surname: str = "", forenames: str = "", dob: str = "") -> list:
+    """What each of the 16 characters should be, from the driver's details (None = unknown)."""
     expected = [None] * 16
     sur = re.sub(r"[^A-Z]", "", str(surname or "").upper())
     if sur.startswith("MAC"):
         sur = "MC" + sur[3:]
     if sur:
-        for i, ch in enumerate((sur[:5]).ljust(5, "9")):
+        for i, ch in enumerate(sur[:5].ljust(5, "9")):
             expected[i] = ch
     names = [re.sub(r"[^A-Z]", "", w) for w in str(forenames or "").upper().split()]
     names = [w for w in names if w and w not in _NAME_TITLES]
     if names:
-        initials = (names[0][0] + (names[1][0] if len(names) > 1 else "9"))
-        expected[11], expected[12] = initials[0], initials[1]
+        expected[11] = names[0][0]
+        expected[12] = names[1][0] if len(names) > 1 else "9"
     m = re.match(r"\s*(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})", str(dob or ""))
     if m:
         d, mo, y = m.group(1).zfill(2), m.group(2).zfill(2), m.group(3)
+        # month's first digit is +5 for women, so only its second digit is fixed
         expected[5], expected[7], expected[8], expected[9], expected[10] = y[2], mo[1], d[0], d[1], y[3]
-    chars = list(lic)
-    for i, want in enumerate(expected):
-        if want and chars[i] != want and frozenset((chars[i], want)) in _LOOKALIKE:
-            chars[i] = want
-    return "".join(chars)
+    return expected
+
+def _fix_licence_window(raw: str, expected: list) -> tuple[str, int, int, int]:
+    """Correct one 16-character run. Returns (fixed, changes, mismatches, surname_mismatches)."""
+    out, changes, mismatches, sur_mis = [], 0, 0, 0
+    for i, (ch, kind) in enumerate(zip(raw, _LIC_KIND)):
+        want = expected[i]
+        if want and ch != want and _lookalike(ch, want):
+            ch, changes = want, changes + 1          # the driver's details settle it
+        elif kind == "D" and not ch.isdigit() and ch in _TO_DIGIT:
+            ch, changes = _TO_DIGIT[ch], changes + 1
+        elif kind in ("L9", "L") and ch.isdigit() and not (kind == "L9" and ch == "9") and ch in _TO_LETTER:
+            ch, changes = _TO_LETTER[ch], changes + 1
+        if want and ch != want:
+            mismatches += 1
+            if i < 5:
+                sur_mis += 1
+        out.append(ch)
+    return "".join(out), changes, mismatches, sur_mis
+
+def find_licence(text: str, surname: str = "", forenames: str = "", dob: str = "",
+                 require_surname: bool = False) -> str:
+    """Find the most likely licence number in `text` (a field or a whole card's text).
+
+    Every 16-character run is corrected and scored; the run that needs the
+    fewest corrections and best matches the driver's details wins.
+    """
+    compact = re.sub(r"[^A-Z0-9]", "", str(text or "").upper())
+    if len(compact) < 16:
+        return ""
+    expected = _licence_expected(surname, forenames, dob)
+    know_surname = expected[0] is not None
+    best, best_score = "", None
+    for i in range(len(compact) - 15):
+        fixed, changes, mismatches, sur_mis = _fix_licence_window(compact[i:i + 16], expected)
+        if not _LIC_PATTERN.fullmatch(fixed):
+            continue
+        if require_surname and (not know_surname or sur_mis):
+            continue
+        score = changes + 4 * mismatches
+        if best_score is None or score < best_score:
+            best, best_score = fixed, score
+    return best
+
+def normalize_license_number(s: str) -> str:
+    """Return the 16-character UK licence number, correcting look-alike mix-ups."""
+    compact = re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
+    return find_licence(compact) or compact
+
+def fix_licence_with_details(lic: str, surname: str = "", forenames: str = "", dob: str = "") -> str:
+    """Re-check a licence number against the driver's surname, initials and date of birth."""
+    return find_licence(lic, surname, forenames, dob) or normalize_license_number(lic)
 
 
 def _grab(blob, start_pats, end_pats):
@@ -1507,8 +1530,14 @@ def run_ocr_azure(uploaded_file) -> dict:
         if out.get("licence") and not _LIC_PATTERN.fullmatch(out["licence"]) and backup.get("licence"):
             out["licence"] = backup["licence"]
 
-    if out.get("licence"):
-        out["licence"] = fix_licence_with_details(out["licence"], out.get("surname", ""), out.get("forename", ""), out.get("dob", ""))
+    details = (out.get("surname", ""), out.get("forename", ""), out.get("dob", ""))
+    lic = find_licence(_field_str(fields, "DocumentNumber"), *details)
+    if not lic and isinstance(content, str):
+        lic = find_licence(content, *details, require_surname=True)
+    if lic:
+        out["licence"] = lic
+    elif out.get("licence"):
+        out["licence"] = fix_licence_with_details(out["licence"], *details)
     out["seconds"] = round(_time_mod.perf_counter() - t0, 1)
     try:
         out["signature_bytes"] = extract_signature_crop(result, card_img, allow_position_fallback=card_img is not orig_img)
@@ -1573,21 +1602,14 @@ def parse_licence(raw: str) -> dict:
 
     licence = ""
     clean_strip = re.sub(r"\s", "", blob_proc)
-    lic_match = re.search(r"5\.?([A-Z9]{5}\d{6}[A-Z9]{2}[A-Z0-9]{3,5})", clean_strip)
-    if not lic_match:
-        lic_match = re.search(r"([A-Z9]{5}\d{6}[A-Z9]{2}[A-Z0-9]{3,5})", clean_strip)
-    if lic_match:
-        licence = normalize_license_number(lic_match.group(1))
-    else:
-        # Look-alike mistakes (e.g. "09" for initials "O9") break the strict
-        # pattern: try every 16-character run after the "5." field marker.
-        for m5 in re.finditer(r"5\.([A-Z0-9]{16,20})", clean_strip):
-            cand = normalize_license_number(m5.group(1))
-            if _LIC_PATTERN.fullmatch(cand):
-                licence = cand
-                break
-    if licence:
-        licence = fix_licence_with_details(licence, surname, forename, dob)
+    # 1) the text right after the "5." field marker, 2) anywhere on the card,
+    #    but only where it starts with the driver's surname.
+    for m5 in re.finditer(r"5\.([A-Z0-9]{16,22})", clean_strip):
+        licence = find_licence(m5.group(1), surname, forename, dob)
+        if licence:
+            break
+    if not licence:
+        licence = find_licence(clean_strip, surname, forename, dob, require_surname=True)
 
     raw_8 = _grab(blob_proc, [r"8\."], [r"9\."]) or (re.search(r"8\.\s*(.*?)(?=\s*9\.)", blob_proc, re.DOTALL).group(1).strip() if re.search(r"8\.\s*(.*?)(?=\s*9\.)", blob_proc, re.DOTALL) else blob_proc)
     raw_9_match = re.search(r"9\.\s*(.*?)(?=\s*10\.|$)", blob_proc, re.DOTALL)

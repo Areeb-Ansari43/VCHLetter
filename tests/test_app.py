@@ -954,3 +954,37 @@ def test_contract_dates_not_linked_to_permission_letter():
     import streamlit_app
     code = open(streamlit_app.__file__, encoding="utf-8").read()
     assert "_sync_pair" not in code
+
+def test_licence_one_vs_i_vs_l():
+    from streamlit_app import normalize_license_number, fix_licence_with_details, find_licence
+    # A real "1" in the date of birth read as "I" or lower-case "l"
+    assert normalize_license_number("SMITH8I2151J99AB") == "SMITH812151J99AB"
+    assert normalize_license_number("smith8l2151j99ab") == "SMITH812151J99AB"
+    # A real "I" initial read as "1"
+    assert normalize_license_number("SMITH812151199AB") == "SMITH812151I99AB"
+    # Surname letters L read as 1: only the surname can tell L from I
+    assert fix_licence_with_details("HI11S812151J99AB", "HILLS", "JOHN") == "HILLS812151J99AB"
+    # The date of birth settles digits that were read as letters
+    assert fix_licence_with_details("SMITH8I2I5IJ99AB", "SMITH", "JOHN", "15/12/1981") == "SMITH812151J99AB"
+    # Extra characters around the number (field marker, issue number) don't shift it
+    assert find_licence("SABCDE812151XY9AB12") == "ABCDE812151XY9AB"
+
+def test_licence_found_anywhere_on_card_when_field_missing():
+    from streamlit_app import find_licence
+    card = "DRIVING LICENCE 1. BROWN 2. ANNA MARIE 3. 15.12.1981 BROWN 8I2151 AM9XY 12 8. 1 HIGH ST"
+    assert find_licence(card, "BROWN", "ANNA MARIE", "15/12/1981", require_surname=True) == "BROWN812151AM9XY"
+    # Without the surname matching, nothing is guessed from the rest of the card
+    assert find_licence("1 HIGH STREET 12345678 ABCDEFGH", "BROWN", require_surname=True) == ""
+
+def test_azure_finds_licence_in_card_text_when_field_empty():
+    mock_doc = MagicMock()
+    mock_doc.fields = {}
+    res = MagicMock(); res.documents = [mock_doc]; res.pages = []
+    res.content = "1. BROWN 2. ANNA 3. 15.12.1981 4b. 01.01.2030 BROWN8I2151A99XY 12 8. 1 HIGH STREET, LONDON, SW1A 1AA 9. B"
+    poller = MagicMock(); poller.result.return_value = res
+    client = MagicMock(); client.begin_analyze_document.return_value = poller
+    buf = io.BytesIO(); Image.new("RGB", (800, 500), "white").save(buf, format="JPEG"); buf.name = "l.jpg"
+    with patch("streamlit_app.DocumentIntelligenceClient", return_value=client), \
+         patch("streamlit_app.st.secrets", {"AZURE_DOCINTEL_ENDPOINT": "https://x/", "AZURE_DOCINTEL_KEY": "k3"}):
+        out = run_ocr_azure(buf)
+    assert out["licence"] == "BROWN812151A99XY"
